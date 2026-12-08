@@ -30,7 +30,7 @@ jobs:
 
     steps:
 
-      # 1. Python setup
+      # 1. Setup Python
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -51,19 +51,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -n "$OCI_USER_OCID"
-          test -n "$OCI_TENANCY_OCID"
-          test -n "$OCI_FINGERPRINT"
-          test -n "$OCI_PRIVATE_KEY"
-          test -n "$OCI_REGION"
-          test -n "$OCI_STACK_OCID"
+          for name in OCI_USER_OCID OCI_TENANCY_OCID OCI_FINGERPRINT OCI_PRIVATE_KEY OCI_REGION OCI_STACK_OCID; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing configuration: $name"
+              exit 1
+            fi
+          done
 
           mkdir -p "$HOME/.oci"
           chmod 700 "$HOME/.oci"
 
-          printf '%s' "$OCI_PRIVATE_KEY" \
-            > "$HOME/.oci/oci_api_key.pem"
-
+          printf '%s' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
           cat > "$HOME/.oci/config" <<EOF
@@ -89,14 +87,21 @@ jobs:
             --stack-id "$OCI_STACK_OCID" \
             --output json)
 
-          COMPARTMENT_ID=$(echo "$STACK_JSON" | \
-            jq -er '.data["compartment-id"]')
-
-          STACK_STATE=$(echo "$STACK_JSON" | \
-            jq -er '.data["lifecycle-state"]')
+          read -r COMPARTMENT_ID STACK_STATE < <(
+            printf '%s' "$STACK_JSON" | python -c '
+          import json, sys
+          d = json.load(sys.stdin)["data"]
+          print(d["compartment-id"], d["lifecycle-state"])
+          '
+          )
 
           if [[ "$STACK_STATE" != "ACTIVE" ]]; then
             echo "Stack is not ACTIVE: $STACK_STATE"
+            exit 1
+          fi
+
+          if [[ -z "$COMPARTMENT_ID" ]]; then
+            echo "Compartment OCID missing."
             exit 1
           fi
 
@@ -123,42 +128,61 @@ jobs:
 
           echo "OCI response received."
 
-          INSTANCE_COUNT=$(jq '
-            [
-              .data[]?
-              | select(
-                  .["lifecycle-state"] != "TERMINATED"
-                  and .["lifecycle-state"] != "TERMINATING"
-                )
-            ] | length
-          ' "$RESPONSE_FILE")
+          INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
+
+          if isinstance(response, list):
+              instances = response
+          elif isinstance(response, dict) and isinstance(response.get("data"), list):
+              instances = response["data"]
+          else:
+              keys = list(response.keys()) if isinstance(response, dict) else type(response).__name__
+              print(f"Unexpected OCI response structure: {keys}", file=sys.stderr)
+              sys.exit(1)
+
+          active = [
+              item for item in instances
+              if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")
+          ]
+
+          print(len(active))
+          PY
+          )
 
           echo "Existing instances: $INSTANCE_COUNT"
 
-          if ! [[ "$INSTANCE_COUNT" =~ ^[0-9]+$ ]]; then
-            echo "Unable to determine instance count."
+          if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]]; then
+            echo "Invalid instance count."
             exit 1
           fi
 
           if [[ "$INSTANCE_COUNT" -gt 0 ]]; then
-            echo "An existing instance was found."
-            echo "Skipping deployment to prevent duplicates."
+            echo "Existing instance detected."
             echo "found=true" >> "$GITHUB_OUTPUT"
+
+            echo "Disabling future scheduled retries..."
+
+            gh api --method PUT \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable" \
+              || echo "WARNING: Could not disable workflow automatically."
+
           else
             echo "No existing instances found."
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # 6. Skip if instance exists
+      # 6. Skip deployment if VM exists
       - name: Skip deployment if instance exists
         if: steps.instance_check.outputs.found == 'true'
-        shell: bash
         run: |
-          echo "Existing instance detected."
-          echo "No new Apply job will be submitted."
-          echo "Check the OCI console before continuing."
+          echo "An existing instance was detected."
+          echo "Deployment skipped to prevent duplicates."
 
-      # 7. Inspect previous Resource Manager jobs
+      # 7. Inspect previous Apply jobs
       - name: Inspect previous Apply jobs
         id: previous_job
         if: steps.instance_check.outputs.found == 'false'
@@ -166,58 +190,75 @@ jobs:
         run: |
           set -euo pipefail
 
-          JOB_LIST=$(oci resource-manager job list \
+          JOB_FILE="$RUNNER_TEMP/oci-jobs.json"
+
+          oci resource-manager job list \
             --stack-id "$OCI_STACK_OCID" \
             --all \
-            --output json)
+            --output json > "$JOB_FILE"
 
-          ACTIVE_COUNT=$(echo "$JOB_LIST" | jq '
-            [
-              .data[]?
-              | select(
-                  .["lifecycle-state"] == "ACCEPTED"
-                  or .["lifecycle-state"] == "IN_PROGRESS"
-                  or .["lifecycle-state"] == "CANCELING"
-                )
-            ] | length
-          ')
+          read -r ACTIVE_COUNT LAST_JOB_ID LAST_JOB_STATE < <(
+            python - "$JOB_FILE" <<'PY'
+          import json
+          import sys
 
-          echo "Active Resource Manager jobs: $ACTIVE_COUNT"
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
+
+          if isinstance(response, list):
+              jobs = response
+          elif isinstance(response, dict) and isinstance(response.get("data"), list):
+              jobs = response["data"]
+          else:
+              print("Unexpected OCI job response structure", file=sys.stderr)
+              sys.exit(1)
+
+          apply_jobs = [
+              job for job in jobs
+              if str(job.get("operation", "")).upper() == "APPLY"
+          ]
+
+          active_states = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
+
+          active = [
+              job for job in apply_jobs
+              if job.get("lifecycle-state") in active_states
+          ]
+
+          latest = max(
+              apply_jobs,
+              key=lambda job: job.get("time-created", ""),
+              default=None
+          )
+
+          print(
+              len(active),
+              latest.get("id", "-") if latest else "-",
+              latest.get("lifecycle-state", "-") if latest else "-"
+          )
+          PY
+          )
+
+          echo "Active Apply jobs: $ACTIVE_COUNT"
+          echo "Latest Apply state: $LAST_JOB_STATE"
 
           if [[ "$ACTIVE_COUNT" -gt 0 ]]; then
-            echo "A Resource Manager job is still active."
+            echo "An Apply job is already running."
             echo "Skipping this retry."
             echo "should_apply=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          LATEST_JOB=$(echo "$JOB_LIST" | jq -c '
-            [
-              .data[]?
-              | select(.operation == "APPLY")
-            ]
-            | sort_by(.["time-created"])
-            | last // empty
-          ')
-
-          if [[ -z "$LATEST_JOB" ]]; then
+          if [[ "$LAST_JOB_ID" == "-" ]]; then
             echo "No previous Apply job found."
             echo "should_apply=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          LAST_JOB_ID=$(echo "$LATEST_JOB" | jq -r '.id')
-
-          LAST_JOB_STATE=$(echo "$LATEST_JOB" | \
-            jq -r '.["lifecycle-state"]')
-
-          echo "Latest Apply state: $LAST_JOB_STATE"
-
           case "$LAST_JOB_STATE" in
 
             FAILED)
-
-              echo "Checking previous Apply logs..."
+              echo "Inspecting previous Apply failure..."
 
               sleep 3
 
@@ -227,47 +268,37 @@ jobs:
               if echo "$LOGS" | grep -Eiq \
                 'out of host capacity|host capacity|out of capacity'; then
 
-                echo "Capacity failure detected."
-                echo "Retry permitted."
+                echo "Capacity failure confirmed."
+                echo "Retry is permitted."
                 echo "should_apply=true" >> "$GITHUB_OUTPUT"
 
               else
-
                 echo "Failure is not confirmed as a capacity issue."
                 echo "$LOGS" | tail -n 80
-
                 echo "should_apply=false" >> "$GITHUB_OUTPUT"
                 exit 1
-
               fi
               ;;
 
             SUCCEEDED)
-
-              echo "Previous Apply succeeded."
-              echo "No instance detected."
+              echo "Previous Apply succeeded but no instance was detected."
               echo "Manual investigation required."
-
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
 
             CANCELED)
-
               echo "Previous Apply was canceled."
               echo "Manual investigation required."
-
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
 
             *)
-
-              echo "Unexpected job state: $LAST_JOB_STATE"
+              echo "Unexpected Apply state: $LAST_JOB_STATE"
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
-
           esac
 
       # 8. Submit Apply job
@@ -280,12 +311,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Submitting Ubuntu stack Apply job..."
+          echo "Submitting OCI Apply job..."
 
           JOB_ID=$(oci resource-manager job create-apply-job \
             --stack-id "$OCI_STACK_OCID" \
             --execution-plan-strategy AUTO_APPROVED \
-            --display-name "GitHub Ubuntu retry $(date -u +%Y%m%dT%H%M%SZ)" \
+            --display-name "Ubuntu Free Tier retry $(date -u +%Y%m%dT%H%M%SZ)" \
             --query 'data.id' \
             --raw-output)
 
@@ -319,32 +350,39 @@ jobs:
             case "$STATE" in
 
               SUCCEEDED)
-
-                echo "Apply job succeeded."
+                echo "Apply succeeded."
 
                 sleep 3
+
+                RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
 
                 oci compute instance list \
                   --compartment-id "$COMPARTMENT_ID" \
                   --all \
-                  --output json \
-                  > "$RUNNER_TEMP/oci-instances.json"
+                  --output json > "$RESPONSE_FILE"
 
-                INSTANCE_COUNT=$(jq '
-                  [
-                    .data[]?
-                    | select(
-                        .["lifecycle-state"] != "TERMINATED"
-                        and .["lifecycle-state"] != "TERMINATING"
-                      )
-                  ] | length
-                ' "$RUNNER_TEMP/oci-instances.json")
+                INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
+
+          instances = response if isinstance(response, list) else response.get("data")
+
+          if not isinstance(instances, list):
+              raise SystemExit("Unexpected OCI instance response")
+
+          print(sum(
+              1 for item in instances
+              if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")
+          ))
+          PY
+                )
 
                 if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]] || \
                    [[ "$INSTANCE_COUNT" -eq 0 ]]; then
-
                   echo "Apply succeeded but no instance was detected."
-                  echo "Manual verification required."
                   exit 1
                 fi
 
@@ -360,8 +398,7 @@ jobs:
                 ;;
 
               FAILED)
-
-                echo "Apply job failed."
+                echo "Apply failed."
 
                 sleep 3
 
@@ -371,39 +408,33 @@ jobs:
                 if echo "$LOGS" | grep -Eiq \
                   'out of host capacity|host capacity|out of capacity'; then
 
-                  echo "Confirmed host capacity failure."
+                  echo "Confirmed capacity failure."
                   echo "Next scheduled run can retry."
                   exit 0
 
                 else
-
                   echo "Non-capacity failure detected."
                   echo "$LOGS" | tail -n 100
                   exit 1
-
                 fi
                 ;;
 
               CANCELED)
-
                 echo "Apply job was canceled."
                 exit 1
                 ;;
 
               ACCEPTED|IN_PROGRESS|CANCELING)
-
                 sleep 60
                 ;;
 
               *)
-
-                echo "Unexpected Apply job state: $STATE"
+                echo "Unexpected job state: $STATE"
                 exit 1
                 ;;
-
             esac
 
           done
 
-          echo "Apply job is still running."
+          echo "Apply is still running."
           echo "Next scheduled run will check its status."
