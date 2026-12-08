@@ -10,7 +10,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     env:
       OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -19,24 +19,32 @@ jobs:
       OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
       OCI_REGION: ${{ vars.OCI_REGION }}
       OCI_STACK_OCID: ${{ vars.OCI_STACK_OCID }}
-      OCI_COMPARTMENT_OCID: ${{ vars.OCI_COMPARTMENT_OCID }}
 
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-       
 
       - name: Install OCI CLI
+        shell: bash
         run: |
+          set -euo pipefail
           python -m pip install --upgrade pip
           python -m pip install oci-cli
+          oci --version
 
       - name: Configure OCI authentication
         shell: bash
         run: |
           set -euo pipefail
+
+          test -n "$OCI_USER_OCID"
+          test -n "$OCI_TENANCY_OCID"
+          test -n "$OCI_FINGERPRINT"
+          test -n "$OCI_PRIVATE_KEY"
+          test -n "$OCI_REGION"
+          test -n "$OCI_STACK_OCID"
 
           mkdir -p "$HOME/.oci"
           chmod 700 "$HOME/.oci"
@@ -57,9 +65,10 @@ jobs:
 
           chmod 600 "$HOME/.oci/config"
 
-          echo "OCI configuration created."
+          echo "OCI configuration created successfully."
 
       - name: Verify OCI authentication
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -71,6 +80,7 @@ jobs:
           echo "OCI authentication successful."
 
       - name: Verify existing Ubuntu stack
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -79,14 +89,34 @@ jobs:
             --query 'data.{Name:"display-name",State:"lifecycle-state"}' \
             --output json
 
+      - name: Retrieve correct compartment OCID
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMPARTMENT_ID=$(oci resource-manager stack get \
+            --stack-id "$OCI_STACK_OCID" \
+            --query 'data."compartment-id"' \
+            --raw-output)
+
+          if [[ ! "$COMPARTMENT_ID" =~ ^ocid1\. ]]; then
+            echo "Invalid compartment OCID returned."
+            exit 1
+          fi
+
+          echo "COMPARTMENT_ID=$COMPARTMENT_ID" >> "$GITHUB_ENV"
+
+          echo "Compartment retrieved successfully."
+
       - name: Check existing instances
+        shell: bash
         run: |
           set -euo pipefail
 
           oci compute instance list \
-            --compartment-id "$OCI_COMPARTMENT_OCID" \
+            --compartment-id "$COMPARTMENT_ID" \
             --all \
-            --query "data[].{Name:\"display-name\",State:\"lifecycle-state\"}" \
+            --query 'data[].{Name:"display-name",State:"lifecycle-state"}' \
             --output table
 
-          echo "OCI read-access test completed."
+          echo "Instance listing successful."
