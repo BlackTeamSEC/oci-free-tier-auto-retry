@@ -1,0 +1,340 @@
+
+name: OCI Ubuntu Free Tier Auto Retry
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: oci-ubuntu-stack-apply
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+      OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+      OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+      OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+      OCI_REGION: ${{ vars.OCI_REGION }}
+      OCI_STACK_OCID: ${{ vars.OCI_STACK_OCID }}
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install OCI CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install oci-cli
+          oci --version
+
+      - name: Configure OCI authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -n "$OCI_USER_OCID"
+          test -n "$OCI_TENANCY_OCID"
+          test -n "$OCI_FINGERPRINT"
+          test -n "$OCI_PRIVATE_KEY"
+          test -n "$OCI_REGION"
+          test -n "$OCI_STACK_OCID"
+
+          mkdir -p "$HOME/.oci"
+          chmod 700 "$HOME/.oci"
+
+          printf '%s' "$OCI_PRIVATE_KEY" \
+            > "$HOME/.oci/oci_api_key.pem"
+
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
+
+          cat > "$HOME/.oci/config" <<EOF
+          [DEFAULT]
+          user=$OCI_USER_OCID
+          fingerprint=$OCI_FINGERPRINT
+          tenancy=$OCI_TENANCY_OCID
+          region=$OCI_REGION
+          key_file=$HOME/.oci/oci_api_key.pem
+          EOF
+
+          chmod 600 "$HOME/.oci/config"
+
+          echo "OCI authentication configured."
+
+      - name: Verify stack and retrieve compartment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_JSON=$(oci resource-manager stack get \
+            --stack-id "$OCI_STACK_OCID" \
+            --output json)
+
+          COMPARTMENT_ID=$(echo "$STACK_JSON" | \
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["compartment-id"])')
+
+          STACK_STATE=$(echo "$STACK_JSON" | \
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["lifecycle-state"])')
+
+          if [[ "$STACK_STATE" != "ACTIVE" ]]; then
+            echo "Stack is not ACTIVE: $STACK_STATE"
+            exit 1
+          fi
+
+          echo "COMPARTMENT_ID=$COMPARTMENT_ID" >> "$GITHUB_ENV"
+          echo "Ubuntu stack verified."
+
+      - name: Check for an existing instance
+        id: instance_check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          INSTANCE_JSON=$(oci compute instance list \
+            --compartment-id "$COMPARTMENT_ID" \
+            --all \
+            --output json)
+
+          INSTANCE_COUNT=$(echo "$INSTANCE_JSON" | \
+            python3 -c '
+          import json,sys
+          instances=json.load(sys.stdin).get("data",[])
+          existing=[i for i in instances
+            if i.get("lifecycle-state") not in ("TERMINATED","TERMINATING")]
+          print(len(existing))
+          ')
+
+          echo "Existing non-terminated instances: $INSTANCE_COUNT"
+
+          if [[ "$INSTANCE_COUNT" -gt 0 ]]; then
+            echo "An instance already exists in this compartment."
+            echo "Skipping deployment to prevent duplicate VM creation."
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No existing instances found."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stop automation if an instance exists
+        if: steps.instance_check.outputs.found == 'true'
+        shell: bash
+        run: |
+          gh api --method PUT \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable" \
+            || echo "WARNING: Could not disable workflow automatically."
+
+          echo "Automation stopped. Verify the existing instance in OCI."
+
+      - name: Inspect previous Apply jobs
+        if: steps.instance_check.outputs.found == 'false'
+        id: previous_job
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          JOBS_JSON=$(oci resource-manager job list \
+            --stack-id "$OCI_STACK_OCID" \
+            --all \
+            --output json)
+
+          LATEST_INFO=$(echo "$JOBS_JSON" | python3 -c '
+          import json,sys
+          jobs=json.load(sys.stdin).get("data",[])
+          jobs=[j for j in jobs if str(j.get("operation","")).upper()=="APPLY"]
+          jobs.sort(key=lambda j:j.get("time-created",""))
+          if jobs:
+              j=jobs[-1]
+              print(j.get("id","")+"\t"+j.get("lifecycle-state",""))
+          ')
+
+          if [[ -z "$LATEST_INFO" ]]; then
+            echo "No previous Apply jobs found."
+            echo "job_id=" >> "$GITHUB_OUTPUT"
+            echo "state=NONE" >> "$GITHUB_OUTPUT"
+          else
+            IFS=$'\t' read -r JOB_ID JOB_STATE <<< "$LATEST_INFO"
+
+            echo "Latest Apply job state: $JOB_STATE"
+            echo "job_id=$JOB_ID" >> "$GITHUB_OUTPUT"
+            echo "state=$JOB_STATE" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Evaluate previous job
+        if: steps.instance_check.outputs.found == 'false'
+        shell: bash
+        env:
+          LAST_JOB_ID: ${{ steps.previous_job.outputs.job_id }}
+          LAST_JOB_STATE: ${{ steps.previous_job.outputs.state }}
+        run: |
+          set -euo pipefail
+
+          case "$LAST_JOB_STATE" in
+            NONE)
+              echo "Ready for initial Apply."
+              ;;
+
+            ACCEPTED|IN_PROGRESS|CANCELING)
+              echo "Previous Apply job is still running."
+              echo "Skipping this retry."
+              exit 0
+              ;;
+
+            SUCCEEDED)
+              echo "Previous Apply succeeded but no instance was found."
+              echo "Manual investigation required."
+              exit 1
+              ;;
+
+            FAILED)
+              echo "Inspecting previous failure logs..."
+
+              LOGS=$(oci resource-manager job get-job-logs-content \
+                --job-id "$LAST_JOB_ID" --raw-output 2>&1 || true)
+
+              if echo "$LOGS" | grep -Eiq \
+                'out of host capacity|host capacity|out of capacity'; then
+                echo "Confirmed capacity failure."
+                echo "A new Apply attempt is permitted."
+              else
+                echo "Failure was not confirmed as a capacity issue."
+                echo "$LOGS" | tail -n 80
+                exit 1
+              fi
+              ;;
+
+            CANCELED)
+              echo "Previous job was canceled. Manual review required."
+              exit 1
+              ;;
+
+            *)
+              echo "Unexpected previous job state: $LAST_JOB_STATE"
+              exit 1
+              ;;
+          esac
+
+      - name: Submit new Apply job
+        if: steps.instance_check.outputs.found == 'false'
+        id: apply
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Submitting OCI Resource Manager Apply job..."
+
+          JOB_ID=$(oci resource-manager job create-apply-job \
+            --stack-id "$OCI_STACK_OCID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --display-name "GitHub Ubuntu retry $(date -u +%Y%m%dT%H%M%SZ)" \
+            --query 'data.id' \
+            --raw-output)
+
+          if [[ -z "$JOB_ID" || "$JOB_ID" == "None" ]]; then
+            echo "Apply job creation failed."
+            exit 1
+          fi
+
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+          echo "Apply job submitted successfully."
+
+      - name: Monitor Apply job
+        if: steps.instance_check.outputs.found == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Monitoring job: $JOB_ID"
+
+          for attempt in $(seq 1 30); do
+
+            STATE=$(oci resource-manager job get \
+              --job-id "$JOB_ID" \
+              --query 'data."lifecycle-state"' \
+              --raw-output)
+
+            echo "Attempt $attempt: $STATE"
+
+            case "$STATE" in
+
+              SUCCEEDED)
+                echo "Apply job succeeded."
+
+                INSTANCE_JSON=$(oci compute instance list \
+                  --compartment-id "$COMPARTMENT_ID" \
+                  --all \
+                  --output json)
+
+                INSTANCE_COUNT=$(echo "$INSTANCE_JSON" | \
+                  python3 -c '
+                import json,sys
+                instances=json.load(sys.stdin).get("data",[])
+                existing=[i for i in instances
+                  if i.get("lifecycle-state") not in ("TERMINATED","TERMINATING")]
+                print(len(existing))
+                ')
+
+                if [[ "$INSTANCE_COUNT" -eq 0 ]]; then
+                  echo "Apply succeeded but no instance was found."
+                  echo "Manual verification required."
+                  exit 1
+                fi
+
+                echo "Instance detected. Disabling future retries."
+
+                gh api --method PUT \
+                  "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable"
+
+                echo "VM deployment completed."
+                exit 0
+                ;;
+
+              FAILED)
+                echo "Apply job failed."
+
+                LOGS=$(oci resource-manager job get-job-logs-content \
+                  --job-id "$JOB_ID" --raw-output 2>&1 || true)
+
+                if echo "$LOGS" | grep -Eiq \
+                  'out of host capacity|host capacity|out of capacity'; then
+                  echo "Confirmed host capacity failure."
+                  echo "Next scheduled run will retry."
+                  exit 0
+                fi
+
+                echo "Non-capacity failure. Automatic retry stopped."
+                echo "$LOGS" | tail -n 100
+                exit 1
+                ;;
+
+              CANCELED)
+                echo "Apply job was canceled."
+                exit 1
+                ;;
+
+              ACCEPTED|IN_PROGRESS|CANCELING)
+                sleep 60
+                ;;
+
+              *)
+                echo "Unexpected job state: $STATE"
+                exit 1
+                ;;
+            esac
+          done
+
+          echo "Job is still running after 30 minutes."
+          echo "A subsequent run will check its status before retrying."
