@@ -30,7 +30,7 @@ jobs:
 
     steps:
 
-      # 1. Install Python
+      # 1. Python setup
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -90,24 +90,20 @@ jobs:
             --output json)
 
           COMPARTMENT_ID=$(echo "$STACK_JSON" | \
-            jq -r '.data["compartment-id"]')
+            jq -er '.data["compartment-id"]')
 
           STACK_STATE=$(echo "$STACK_JSON" | \
-            jq -r '.data["lifecycle-state"]')
+            jq -er '.data["lifecycle-state"]')
 
           if [[ "$STACK_STATE" != "ACTIVE" ]]; then
             echo "Stack is not ACTIVE: $STACK_STATE"
             exit 1
           fi
 
-          if [[ -z "$COMPARTMENT_ID" || "$COMPARTMENT_ID" == "null" ]]; then
-            echo "Could not retrieve compartment OCID."
-            exit 1
-          fi
-
           echo "COMPARTMENT_ID=$COMPARTMENT_ID" >> "$GITHUB_ENV"
 
           echo "Ubuntu stack verified."
+          echo "Compartment retrieved."
 
       # 5. Check existing instances
       - name: Check for an existing instance
@@ -118,11 +114,24 @@ jobs:
 
           echo "Checking OCI compute instances..."
 
-          INSTANCE_COUNT=$(oci compute instance list \
+          RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
+
+          oci compute instance list \
             --compartment-id "$COMPARTMENT_ID" \
             --all \
-            --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" \
-            --raw-output)
+            --output json > "$RESPONSE_FILE"
+
+          echo "OCI response received."
+
+          INSTANCE_COUNT=$(jq '
+            [
+              .data[]?
+              | select(
+                  .["lifecycle-state"] != "TERMINATED"
+                  and .["lifecycle-state"] != "TERMINATING"
+                )
+            ] | length
+          ' "$RESPONSE_FILE")
 
           echo "Existing instances: $INSTANCE_COUNT"
 
@@ -140,15 +149,16 @@ jobs:
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # 6. Skip if an instance already exists
+      # 6. Skip if instance exists
       - name: Skip deployment if instance exists
         if: steps.instance_check.outputs.found == 'true'
+        shell: bash
         run: |
           echo "Existing instance detected."
           echo "No new Apply job will be submitted."
-          echo "Verify the instance in OCI."
+          echo "Check the OCI console before continuing."
 
-      # 7. Check all active Apply jobs and previous failures
+      # 7. Inspect previous Resource Manager jobs
       - name: Inspect previous Apply jobs
         id: previous_job
         if: steps.instance_check.outputs.found == 'false'
@@ -165,20 +175,17 @@ jobs:
             [
               .data[]?
               | select(
-                  .operation == "APPLY"
-                  and (
-                    .["lifecycle-state"] == "ACCEPTED"
-                    or .["lifecycle-state"] == "IN_PROGRESS"
-                    or .["lifecycle-state"] == "CANCELING"
-                  )
+                  .["lifecycle-state"] == "ACCEPTED"
+                  or .["lifecycle-state"] == "IN_PROGRESS"
+                  or .["lifecycle-state"] == "CANCELING"
                 )
             ] | length
           ')
 
-          echo "Active Apply jobs: $ACTIVE_COUNT"
+          echo "Active Resource Manager jobs: $ACTIVE_COUNT"
 
           if [[ "$ACTIVE_COUNT" -gt 0 ]]; then
-            echo "An Apply job is already active."
+            echo "A Resource Manager job is still active."
             echo "Skipping this retry."
             echo "should_apply=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -200,6 +207,7 @@ jobs:
           fi
 
           LAST_JOB_ID=$(echo "$LATEST_JOB" | jq -r '.id')
+
           LAST_JOB_STATE=$(echo "$LATEST_JOB" | \
             jq -r '.["lifecycle-state"]')
 
@@ -208,9 +216,10 @@ jobs:
           case "$LAST_JOB_STATE" in
 
             FAILED)
-              echo "Inspecting previous Apply logs..."
 
-              sleep 2
+              echo "Checking previous Apply logs..."
+
+              sleep 3
 
               LOGS=$(oci resource-manager job get-job-logs-content \
                 --job-id "$LAST_JOB_ID" 2>&1 || true)
@@ -218,34 +227,42 @@ jobs:
               if echo "$LOGS" | grep -Eiq \
                 'out of host capacity|host capacity|out of capacity'; then
 
-                echo "Confirmed capacity failure."
-                echo "A new Apply attempt is permitted."
+                echo "Capacity failure detected."
+                echo "Retry permitted."
                 echo "should_apply=true" >> "$GITHUB_OUTPUT"
 
               else
+
                 echo "Failure is not confirmed as a capacity issue."
                 echo "$LOGS" | tail -n 80
+
                 echo "should_apply=false" >> "$GITHUB_OUTPUT"
                 exit 1
+
               fi
               ;;
 
             SUCCEEDED)
+
               echo "Previous Apply succeeded."
-              echo "No instance was detected."
+              echo "No instance detected."
               echo "Manual investigation required."
+
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
 
             CANCELED)
+
               echo "Previous Apply was canceled."
               echo "Manual investigation required."
+
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
 
             *)
+
               echo "Unexpected job state: $LAST_JOB_STATE"
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
@@ -278,6 +295,7 @@ jobs:
           fi
 
           echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+
           echo "Apply job submitted: $JOB_ID"
 
       # 9. Monitor Apply job
@@ -301,17 +319,30 @@ jobs:
             case "$STATE" in
 
               SUCCEEDED)
-                echo "Apply job succeeded."
-                sleep 2
 
-                INSTANCE_COUNT=$(oci compute instance list \
+                echo "Apply job succeeded."
+
+                sleep 3
+
+                oci compute instance list \
                   --compartment-id "$COMPARTMENT_ID" \
                   --all \
-                  --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" \
-                  --raw-output)
+                  --output json \
+                  > "$RUNNER_TEMP/oci-instances.json"
+
+                INSTANCE_COUNT=$(jq '
+                  [
+                    .data[]?
+                    | select(
+                        .["lifecycle-state"] != "TERMINATED"
+                        and .["lifecycle-state"] != "TERMINATING"
+                      )
+                  ] | length
+                ' "$RUNNER_TEMP/oci-instances.json")
 
                 if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]] || \
                    [[ "$INSTANCE_COUNT" -eq 0 ]]; then
+
                   echo "Apply succeeded but no instance was detected."
                   echo "Manual verification required."
                   exit 1
@@ -322,17 +353,17 @@ jobs:
                 echo "Disabling future scheduled retries..."
 
                 gh api --method PUT \
-                  "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable" \
-                  || echo "WARNING: Workflow could not be disabled automatically."
+                  "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable"
 
                 echo "Deployment completed."
                 exit 0
                 ;;
 
               FAILED)
+
                 echo "Apply job failed."
 
-                sleep 2
+                sleep 3
 
                 LOGS=$(oci resource-manager job get-job-logs-content \
                   --job-id "$JOB_ID" 2>&1 || true)
@@ -341,32 +372,38 @@ jobs:
                   'out of host capacity|host capacity|out of capacity'; then
 
                   echo "Confirmed host capacity failure."
-                  echo "The next scheduled run can retry."
+                  echo "Next scheduled run can retry."
                   exit 0
 
                 else
+
                   echo "Non-capacity failure detected."
                   echo "$LOGS" | tail -n 100
                   exit 1
+
                 fi
                 ;;
 
               CANCELED)
+
                 echo "Apply job was canceled."
                 exit 1
                 ;;
 
               ACCEPTED|IN_PROGRESS|CANCELING)
+
                 sleep 60
                 ;;
 
               *)
+
                 echo "Unexpected Apply job state: $STATE"
                 exit 1
                 ;;
 
             esac
+
           done
 
           echo "Apply job is still running."
-          echo "The next scheduled run will check its status."
+          echo "Next scheduled run will check its status."
