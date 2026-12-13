@@ -63,9 +63,8 @@ jobs:
           printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
-          # Verify key
           if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
-            echo "ERROR: Invalid RSA private key."
+            echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
             exit 1
           fi
 
@@ -130,63 +129,59 @@ jobs:
 
           echo "Checking OCI compute instances in compartment..."
           RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
-          DEBUG_FILE="$RUNNER_TEMP/oci-debug.log"
 
-          # Use --debug and remove --all to avoid paginator issues
           set +e
-          oci --debug compute instance list \
+          oci compute instance list \
             --config-file "$HOME/.oci/config" \
             --profile DEFAULT \
             --compartment-id "$COMPARTMENT_ID" \
-            --output json > "$RESPONSE_FILE" 2> "$DEBUG_FILE"
+            --all \
+            --output json > "$RESPONSE_FILE"
           EXIT_CODE=$?
           set -e
 
           echo "OCI exit code: $EXIT_CODE"
           echo "Response file size: $(wc -c < "$RESPONSE_FILE") bytes"
 
-          # Check if file is empty, but also if it contains valid JSON
-          if [[ ! -s "$RESPONSE_FILE" ]]; then
-            echo "WARNING: OCI returned an empty file. This usually means no instances exist."
-            echo '{"data": []}' > "$RESPONSE_FILE"
+          if [[ $EXIT_CODE -ne 0 ]] || [[ ! -s "$RESPONSE_FILE" ]]; then
+            echo "ERROR: OCI command failed or returned empty output."
+            exit 1
           fi
 
-          # If there is content, validate it
-          if [[ -s "$RESPONSE_FILE" ]]; then
-             python -c '
-             import json
-             import sys
-             try:
-                 with open(sys.argv[1], "r") as f:
-                     json.load(f)
-             except Exception as e:
-                 print(f"Failed to parse JSON: {e}", file=sys.stderr)
-                 sys.exit(1)
-             ' "$RESPONSE_FILE"
-          fi
-
-          # Now count instances safely
+          # Run Python exactly aligned to column 0 to avoid IndentationError
           INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
-          import json
-          import sys
+import json
+import sys
 
-          with open(sys.argv[1], encoding="utf-8") as f:
-              response = json.load(f)
+with open(sys.argv[1], encoding="utf-8") as f:
+    try:
+        response = json.load(f)
+    except json.JSONDecodeError:
+        f.seek(0)
+        print("ERROR: OCI returned invalid JSON. Raw output:", file=sys.stderr)
+        print(f.read(), file=sys.stderr)
+        sys.exit(1)
 
-          instances = response if isinstance(response, list) else response.get("data", [])
-          if not isinstance(instances, list):
-              instances = []
+instances = response if isinstance(response, list) else response.get("data", [])
+if not isinstance(instances, list):
+    print("Unexpected OCI response structure", file=sys.stderr)
+    sys.exit(1)
 
-          active = [
-              item for item in instances
-              if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")
-          ]
+active = [
+    item for item in instances
+    if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")
+]
 
-          print(len(active))
-          PY
+print(len(active))
+PY
           )
 
           echo "Existing instances: $INSTANCE_COUNT"
+
+          if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]]; then
+            echo "Invalid instance count."
+            exit 1
+          fi
 
           if [[ "$INSTANCE_COUNT" -gt 0 ]]; then
             echo "Existing instance detected."
@@ -231,44 +226,44 @@ jobs:
 
           read -r ACTIVE_COUNT LAST_JOB_ID LAST_JOB_STATE < <(
             python - "$JOB_FILE" <<'PY'
-          import json
-          import sys
+import json
+import sys
 
-          with open(sys.argv[1], encoding="utf-8") as f:
-              response = json.load(f)
+with open(sys.argv[1], encoding="utf-8") as f:
+    response = json.load(f)
 
-          if isinstance(response, list):
-              jobs = response
-          elif isinstance(response, dict) and isinstance(response.get("data"), list):
-              jobs = response["data"]
-          else:
-              print("Unexpected OCI job response structure", file=sys.stderr)
-              sys.exit(1)
+if isinstance(response, list):
+    jobs = response
+elif isinstance(response, dict) and isinstance(response.get("data"), list):
+    jobs = response["data"]
+else:
+    print("Unexpected OCI job response structure", file=sys.stderr)
+    sys.exit(1)
 
-          apply_jobs = [
-              job for job in jobs
-              if str(job.get("operation", "")).upper() == "APPLY"
-          ]
+apply_jobs = [
+    job for job in jobs
+    if str(job.get("operation", "")).upper() == "APPLY"
+]
 
-          active_states = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
+active_states = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
 
-          active = [
-              job for job in apply_jobs
-              if job.get("lifecycle-state") in active_states
-          ]
+active = [
+    job for job in apply_jobs
+    if job.get("lifecycle-state") in active_states
+]
 
-          latest = max(
-              apply_jobs,
-              key=lambda job: job.get("time-created", ""),
-              default=None
-          )
+latest = max(
+    apply_jobs,
+    key=lambda job: job.get("time-created", ""),
+    default=None
+)
 
-          print(
-              len(active),
-              latest.get("id", "-") if latest else "-",
-              latest.get("lifecycle-state", "-") if latest else "-"
-          )
-          PY
+print(
+    len(active),
+    latest.get("id", "-") if latest else "-",
+    latest.get("lifecycle-state", "-") if latest else "-"
+)
+PY
           )
 
           echo "Active Apply jobs: $ACTIVE_COUNT"
@@ -385,22 +380,22 @@ jobs:
                 fi
 
                 INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
-          import json
-          import sys
+import json
+import sys
 
-          with open(sys.argv[1], encoding="utf-8") as f:
-              response = json.load(f)
+with open(sys.argv[1], encoding="utf-8") as f:
+    response = json.load(f)
 
-          instances = response if isinstance(response, list) else response.get("data")
+instances = response if isinstance(response, list) else response.get("data")
 
-          if not isinstance(instances, list):
-              raise SystemExit("Unexpected OCI instance response")
+if not isinstance(instances, list):
+    raise SystemExit("Unexpected OCI instance response")
 
-          print(sum(
-              1 for item in instances
-              if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")
-          ))
-          PY
+print(sum(
+    1 for item in instances
+    if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")
+))
+PY
                 )
 
                 if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]] || \
