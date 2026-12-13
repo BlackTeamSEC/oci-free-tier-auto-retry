@@ -60,11 +60,11 @@ jobs:
           mkdir -p "$HOME/.oci"
           chmod 700 "$HOME/.oci"
 
-          # Write key using cat to preserve newlines safely
-          cat <<< "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
+          # Write the key safely
+          printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
-          # Verify the key format
+          # Verify the key is a valid RSA private key
           if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
             echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
             exit 1
@@ -82,26 +82,15 @@ jobs:
           chmod 600 "$HOME/.oci/config"
           echo "OCI authentication configured."
 
-      # 4. Verify OCI connectivity
-      - name: Verify OCI connectivity
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Testing OCI connectivity..."
-          # This ensures the credentials actually work before we query instances
-          if ! oci iam region list --output table; then
-            echo "ERROR: OCI CLI cannot connect. Check credentials."
-            exit 1
-          fi
-          echo "OCI connectivity OK."
-
-      # 5. Verify stack and retrieve compartment
+      # 4. Verify stack and retrieve compartment
       - name: Verify stack and retrieve compartment
         shell: bash
         run: |
           set -euo pipefail
 
+          # Pass config-file explicitly to prevent CLI falling back to empty defaults
           STACK_JSON=$(oci resource-manager stack get \
+            --config-file "$HOME/.oci/config" \
             --stack-id "$OCI_STACK_OCID" \
             --output json 2>&1) || {
               echo "ERROR: Failed to get stack info."
@@ -117,6 +106,9 @@ jobs:
           '
           )
 
+          # Sanitize the compartment ID (remove hidden spaces/carriage returns)
+          COMPARTMENT_ID=$(echo -n "$COMPARTMENT_ID" | tr -d '[:space:]')
+
           if [[ "$STACK_STATE" != "ACTIVE" ]]; then
             echo "Stack is not ACTIVE: $STACK_STATE"
             exit 1
@@ -131,7 +123,7 @@ jobs:
           echo "Ubuntu stack verified."
           echo "Compartment retrieved: $COMPARTMENT_ID"
 
-      # 6. Check existing instances
+      # 5. Check existing instances
       - name: Check for an existing instance
         id: instance_check
         shell: bash
@@ -144,6 +136,8 @@ jobs:
 
           set +e
           oci compute instance list \
+            --config-file "$HOME/.oci/config" \
+            --profile DEFAULT \
             --compartment-id "$COMPARTMENT_ID" \
             --all \
             --output json > "$RESPONSE_FILE" 2> "$ERR_FILE"
@@ -161,10 +155,15 @@ jobs:
             head -c 500 "$RESPONSE_FILE"
             echo ""
             echo "--- Debug: Try listing instances in tenancy root compartment ---"
-            oci compute instance list --compartment-id "$OCI_TENANCY_OCID" --all --output table || true
+            oci compute instance list \
+              --config-file "$HOME/.oci/config" \
+              --compartment-id "$OCI_TENANCY_OCID" \
+              --all \
+              --output table || true
             exit 1
           fi
 
+          # Check if data array is empty
           if grep -q '"data": *\[\]' "$RESPONSE_FILE"; then
             echo "WARNING: OCI returned an empty data array (no instances in this compartment)."
           fi
@@ -214,14 +213,14 @@ jobs:
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # 7. Skip deployment if VM exists
+      # 6. Skip deployment if VM exists
       - name: Skip deployment if instance exists
         if: steps.instance_check.outputs.found == 'true'
         run: |
           echo "An existing instance was detected."
           echo "Deployment skipped to prevent duplicates."
 
-      # 8. Inspect previous Apply jobs
+      # 7. Inspect previous Apply jobs
       - name: Inspect previous Apply jobs
         id: previous_job
         if: steps.instance_check.outputs.found == 'false'
@@ -232,6 +231,7 @@ jobs:
           JOB_FILE="$RUNNER_TEMP/oci-jobs.json"
 
           oci resource-manager job list \
+            --config-file "$HOME/.oci/config" \
             --stack-id "$OCI_STACK_OCID" \
             --all \
             --output json > "$JOB_FILE"
@@ -304,6 +304,7 @@ jobs:
               echo "Inspecting previous Apply failure..."
               sleep 3
               LOGS=$(oci resource-manager job get-job-logs-content \
+                --config-file "$HOME/.oci/config" \
                 --job-id "$LAST_JOB_ID" 2>&1 || true)
               if echo "$LOGS" | grep -Eiq \
                 'out of host capacity|host capacity|out of capacity'; then
@@ -336,7 +337,7 @@ jobs:
               ;;
           esac
 
-      # 9. Submit Apply job
+      # 8. Submit Apply job
       - name: Submit OCI Apply job
         id: apply
         if: |
@@ -347,6 +348,7 @@ jobs:
           set -euo pipefail
           echo "Submitting OCI Apply job..."
           JOB_ID=$(oci resource-manager job create-apply-job \
+            --config-file "$HOME/.oci/config" \
             --stack-id "$OCI_STACK_OCID" \
             --execution-plan-strategy AUTO_APPROVED \
             --display-name "Ubuntu Free Tier retry $(date -u +%Y%m%dT%H%M%SZ)" \
@@ -361,7 +363,7 @@ jobs:
           echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
           echo "Apply job submitted: $JOB_ID"
 
-      # 10. Monitor Apply job
+      # 9. Monitor Apply job
       - name: Monitor OCI Apply job
         if: steps.apply.outcome == 'success'
         shell: bash
@@ -371,6 +373,7 @@ jobs:
 
           for attempt in $(seq 1 30); do
             STATE=$(oci resource-manager job get \
+              --config-file "$HOME/.oci/config" \
               --job-id "$JOB_ID" \
               --query 'data."lifecycle-state"' \
               --raw-output)
@@ -383,6 +386,7 @@ jobs:
                 sleep 3
                 RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
                 oci compute instance list \
+                  --config-file "$HOME/.oci/config" \
                   --compartment-id "$COMPARTMENT_ID" \
                   --all \
                   --output json > "$RESPONSE_FILE"
@@ -429,6 +433,7 @@ jobs:
                 echo "Apply failed."
                 sleep 3
                 LOGS=$(oci resource-manager job get-job-logs-content \
+                  --config-file "$HOME/.oci/config" \
                   --job-id "$JOB_ID" 2>&1 || true)
 
                 if echo "$LOGS" | grep -Eiq \
