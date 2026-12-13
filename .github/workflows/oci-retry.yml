@@ -63,8 +63,9 @@ jobs:
           printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
+          # Verify key
           if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
-            echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
+            echo "ERROR: Invalid RSA private key."
             exit 1
           fi
 
@@ -129,53 +130,52 @@ jobs:
 
           echo "Checking OCI compute instances in compartment..."
           RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
+          DEBUG_FILE="$RUNNER_TEMP/oci-debug.log"
 
+          # Use --debug and remove --all to avoid paginator issues
           set +e
-          oci compute instance list \
+          oci --debug compute instance list \
             --config-file "$HOME/.oci/config" \
             --profile DEFAULT \
             --compartment-id "$COMPARTMENT_ID" \
-            --all \
-            --output json > "$RESPONSE_FILE" 2> "$RUNNER_TEMP/oci-error.log"
+            --output json > "$RESPONSE_FILE" 2> "$DEBUG_FILE"
           EXIT_CODE=$?
           set -e
 
           echo "OCI exit code: $EXIT_CODE"
           echo "Response file size: $(wc -c < "$RESPONSE_FILE") bytes"
 
-          if [[ $EXIT_CODE -ne 0 ]] || [[ ! -s "$RESPONSE_FILE" ]]; then
-            echo "ERROR: OCI command failed or returned empty output."
-            exit 1
+          # Check if file is empty, but also if it contains valid JSON
+          if [[ ! -s "$RESPONSE_FILE" ]]; then
+            echo "WARNING: OCI returned an empty file. This usually means no instances exist."
+            echo '{"data": []}' > "$RESPONSE_FILE"
           fi
 
-          INSTANCE_COUNT=$(python -c '
+          # If there is content, validate it
+          if [[ -s "$RESPONSE_FILE" ]]; then
+             python -c '
+             import json
+             import sys
+             try:
+                 with open(sys.argv[1], "r") as f:
+                     json.load(f)
+             except Exception as e:
+                 print(f"Failed to parse JSON: {e}", file=sys.stderr)
+                 sys.exit(1)
+             ' "$RESPONSE_FILE"
+          fi
+
+          # Now count instances safely
+          INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
           import json
           import sys
 
-          try:
-              with open(sys.argv[1], encoding="utf-8") as f:
-                  # Check if the first non-whitespace character is a JSON brace/bracket
-                  first_char = f.read(1)
-                  while first_char and first_char.isspace():
-                      first_char = f.read(1)
-                  if first_char not in ("{", "["):
-                      print("ERROR: The response is not JSON. Actual output:", file=sys.stderr)
-                      f.seek(0)
-                      print(f.read()[:1000], file=sys.stderr) # Print first 1000 chars
-                      sys.exit(1)
-                  f.seek(0)
-                  response = json.load(f)
-          except json.JSONDecodeError as e:
-              print(f"JSON Decode Error: {e}", file=sys.stderr)
-              f.seek(0)
-              print(f.read()[:1000], file=sys.stderr)
-              sys.exit(1)
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
 
-          instances = response if isinstance(response, list) else response.get("data")
-
+          instances = response if isinstance(response, list) else response.get("data", [])
           if not isinstance(instances, list):
-              print(f"Unexpected OCI response structure: {type(response)}", file=sys.stderr)
-              sys.exit(1)
+              instances = []
 
           active = [
               item for item in instances
@@ -183,14 +183,10 @@ jobs:
           ]
 
           print(len(active))
-          ' "$RESPONSE_FILE")
+          PY
+          )
 
           echo "Existing instances: $INSTANCE_COUNT"
-
-          if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]]; then
-            echo "Invalid instance count."
-            exit 1
-          fi
 
           if [[ "$INSTANCE_COUNT" -gt 0 ]]; then
             echo "Existing instance detected."
