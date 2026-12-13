@@ -60,11 +60,10 @@ jobs:
           mkdir -p "$HOME/.oci"
           chmod 700 "$HOME/.oci"
 
-          # Write the key safely
           printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
-          # Verify the key is a valid RSA private key
+          # Verify private key integrity
           if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
             echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
             exit 1
@@ -88,7 +87,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Pass config-file explicitly to prevent CLI falling back to empty defaults
           STACK_JSON=$(oci resource-manager stack get \
             --config-file "$HOME/.oci/config" \
             --stack-id "$OCI_STACK_OCID" \
@@ -106,8 +104,9 @@ jobs:
           '
           )
 
-          # Sanitize the compartment ID (remove hidden spaces/carriage returns)
+          # Sanitize variables to remove hidden characters/newlines
           COMPARTMENT_ID=$(echo -n "$COMPARTMENT_ID" | tr -d '[:space:]')
+          STACK_STATE=$(echo -n "$STACK_STATE" | tr -d '[:space:]')
 
           if [[ "$STACK_STATE" != "ACTIVE" ]]; then
             echo "Stack is not ACTIVE: $STACK_STATE"
@@ -154,7 +153,7 @@ jobs:
             echo "--- stdout (first 500 chars) ---"
             head -c 500 "$RESPONSE_FILE"
             echo ""
-            echo "--- Debug: Try listing instances in tenancy root compartment ---"
+            echo "--- Debug: Listing instances in Root Tenancy ---"
             oci compute instance list \
               --config-file "$HOME/.oci/config" \
               --compartment-id "$OCI_TENANCY_OCID" \
@@ -163,7 +162,6 @@ jobs:
             exit 1
           fi
 
-          # Check if data array is empty
           if grep -q '"data": *\[\]' "$RESPONSE_FILE"; then
             echo "WARNING: OCI returned an empty data array (no instances in this compartment)."
           fi
