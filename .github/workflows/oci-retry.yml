@@ -15,7 +15,6 @@ concurrency:
 
 jobs:
   deploy:
-    # Using 22.04 to avoid potential CLI/python issues on ubuntu-latest (24.04)
     runs-on: ubuntu-22.04
     timeout-minutes: 40
 
@@ -61,11 +60,9 @@ jobs:
           mkdir -p "$HOME/.oci"
           chmod 700 "$HOME/.oci"
 
-          # Write the key safely
           printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
-          # Verify the key is a valid RSA private key
           if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
             echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
             exit 1
@@ -106,7 +103,6 @@ jobs:
           '
           )
 
-          # Sanitize variables
           COMPARTMENT_ID=$(echo -n "$COMPARTMENT_ID" | tr -d '[:space:]')
           STACK_STATE=$(echo -n "$STACK_STATE" | tr -d '[:space:]')
 
@@ -124,7 +120,7 @@ jobs:
           echo "Ubuntu stack verified."
           echo "Compartment retrieved."
 
-      # 5. Check existing instances (with --debug)
+      # 5. Check existing instances
       - name: Check for an existing instance
         id: instance_check
         shell: bash
@@ -133,16 +129,14 @@ jobs:
 
           echo "Checking OCI compute instances in compartment..."
           RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
-          DEBUG_FILE="$RUNNER_TEMP/oci-debug.log"
 
           set +e
-          # Added --debug to see what the CLI is doing internally
-          oci --debug compute instance list \
+          oci compute instance list \
             --config-file "$HOME/.oci/config" \
             --profile DEFAULT \
             --compartment-id "$COMPARTMENT_ID" \
             --all \
-            --output json > "$RESPONSE_FILE" 2> "$DEBUG_FILE"
+            --output json > "$RESPONSE_FILE" 2> "$RUNNER_TEMP/oci-error.log"
           EXIT_CODE=$?
           set -e
 
@@ -151,29 +145,36 @@ jobs:
 
           if [[ $EXIT_CODE -ne 0 ]] || [[ ! -s "$RESPONSE_FILE" ]]; then
             echo "ERROR: OCI command failed or returned empty output."
-            echo "--- OCI debug log (last 50 lines) ---"
-            tail -n 50 "$DEBUG_FILE"
             exit 1
           fi
 
-          if grep -q '"data": *\[\]' "$RESPONSE_FILE"; then
-            echo "WARNING: OCI returned an empty data array (no instances in this compartment)."
-          fi
-
-          INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
+          INSTANCE_COUNT=$(python -c '
           import json
           import sys
 
-          with open(sys.argv[1], encoding="utf-8") as f:
-              response = json.load(f)
+          try:
+              with open(sys.argv[1], encoding="utf-8") as f:
+                  # Check if the first non-whitespace character is a JSON brace/bracket
+                  first_char = f.read(1)
+                  while first_char and first_char.isspace():
+                      first_char = f.read(1)
+                  if first_char not in ("{", "["):
+                      print("ERROR: The response is not JSON. Actual output:", file=sys.stderr)
+                      f.seek(0)
+                      print(f.read()[:1000], file=sys.stderr) # Print first 1000 chars
+                      sys.exit(1)
+                  f.seek(0)
+                  response = json.load(f)
+          except json.JSONDecodeError as e:
+              print(f"JSON Decode Error: {e}", file=sys.stderr)
+              f.seek(0)
+              print(f.read()[:1000], file=sys.stderr)
+              sys.exit(1)
 
-          if isinstance(response, list):
-              instances = response
-          elif isinstance(response, dict) and isinstance(response.get("data"), list):
-              instances = response["data"]
-          else:
-              keys = list(response.keys()) if isinstance(response, dict) else type(response).__name__
-              print(f"Unexpected OCI response structure: {keys}", file=sys.stderr)
+          instances = response if isinstance(response, list) else response.get("data")
+
+          if not isinstance(instances, list):
+              print(f"Unexpected OCI response structure: {type(response)}", file=sys.stderr)
               sys.exit(1)
 
           active = [
@@ -182,8 +183,7 @@ jobs:
           ]
 
           print(len(active))
-          PY
-          )
+          ' "$RESPONSE_FILE")
 
           echo "Existing instances: $INSTANCE_COUNT"
 
