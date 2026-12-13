@@ -44,7 +44,7 @@ jobs:
           python -m pip install oci-cli
           oci --version
 
-      # 3. Configure OCI authentication
+      # 3. Configure OCI authentication (add private key check)
       - name: Configure OCI authentication
         shell: bash
         run: |
@@ -62,6 +62,13 @@ jobs:
 
           printf '%s' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
+
+          # Key check: if the key format is incorrect, fail directly here
+          if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
+            echo "ERROR: OCI_PRIVATE_KEY is not a valid RSA private key."
+            echo "Please check the secret: it must include -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY-----"
+            exit 1
+          fi
 
           cat > "$HOME/.oci/config" <<EOF
           [DEFAULT]
@@ -84,7 +91,11 @@ jobs:
 
           STACK_JSON=$(oci resource-manager stack get \
             --stack-id "$OCI_STACK_OCID" \
-            --output json)
+            --output json 2>&1) || {
+              echo "ERROR: Failed to get stack info."
+              echo "$STACK_JSON"
+              exit 1
+            }
 
           read -r COMPARTMENT_ID STACK_STATE < <(
             printf '%s' "$STACK_JSON" | python -c '
@@ -109,7 +120,7 @@ jobs:
           echo "Ubuntu stack verified."
           echo "Compartment retrieved."
 
-      # 5. Check existing instances
+      # 5. Check existing instances (force stderr output)
       - name: Check for an existing instance
         id: instance_check
         shell: bash
@@ -118,27 +129,25 @@ jobs:
 
           echo "Checking OCI compute instances..."
           RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
-          ERROR_FILE="$RUNNER_TEMP/oci-error.log"
+          ERR_FILE="$RUNNER_TEMP/oci-error.log"
 
-          # Capture standard error to a file to debug 0-byte failures
-          if ! oci compute instance list \
+          set +e
+          oci compute instance list \
             --compartment-id "$COMPARTMENT_ID" \
             --all \
-            --output json > "$RESPONSE_FILE" 2> "$ERROR_FILE"; then
-            
-            echo "ERROR: OCI CLI command failed."
-            echo "--- stderr output ---"
-            cat "$ERROR_FILE"
-            exit 1
-          fi
+            --output json > "$RESPONSE_FILE" 2> "$ERR_FILE"
+          EXIT_CODE=$?
+          set -e
 
-          echo "OCI response received."
+          echo "OCI exit code: $EXIT_CODE"
           echo "Response file size: $(wc -c < "$RESPONSE_FILE") bytes"
 
-          if [[ ! -s "$RESPONSE_FILE" ]]; then
-            echo "ERROR: OCI response file is empty."
-            echo "--- stderr output (if any) ---"
-            cat "$ERROR_FILE"
+          if [[ $EXIT_CODE -ne 0 ]] || [[ ! -s "$RESPONSE_FILE" ]]; then
+            echo "ERROR: OCI command failed or returned empty output."
+            echo "--- stderr (full) ---"
+            cat "$ERR_FILE"
+            echo "--- stdout (first 200 chars) ---"
+            head -c 200 "$RESPONSE_FILE"
             exit 1
           fi
 
