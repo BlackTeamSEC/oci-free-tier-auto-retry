@@ -44,7 +44,7 @@ jobs:
           python -m pip install oci-cli
           oci --version
 
-      # 3. Configure OCI authentication (add private key check)
+      # 3. Configure OCI authentication
       - name: Configure OCI authentication
         shell: bash
         run: |
@@ -60,13 +60,13 @@ jobs:
           mkdir -p "$HOME/.oci"
           chmod 700 "$HOME/.oci"
 
-          printf '%s' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
+          # Write key using cat to preserve newlines safely
+          cat <<< "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
           chmod 600 "$HOME/.oci/oci_api_key.pem"
 
-          # Key check: if the key format is incorrect, fail directly here
+          # Verify the key format
           if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
-            echo "ERROR: OCI_PRIVATE_KEY is not a valid RSA private key."
-            echo "Please check the secret: it must include -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY-----"
+            echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
             exit 1
           fi
 
@@ -80,10 +80,22 @@ jobs:
           EOF
 
           chmod 600 "$HOME/.oci/config"
-
           echo "OCI authentication configured."
 
-      # 4. Verify stack and retrieve compartment
+      # 4. Verify OCI connectivity
+      - name: Verify OCI connectivity
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Testing OCI connectivity..."
+          # This ensures the credentials actually work before we query instances
+          if ! oci iam region list --output table; then
+            echo "ERROR: OCI CLI cannot connect. Check credentials."
+            exit 1
+          fi
+          echo "OCI connectivity OK."
+
+      # 5. Verify stack and retrieve compartment
       - name: Verify stack and retrieve compartment
         shell: bash
         run: |
@@ -116,18 +128,17 @@ jobs:
           fi
 
           echo "COMPARTMENT_ID=$COMPARTMENT_ID" >> "$GITHUB_ENV"
-
           echo "Ubuntu stack verified."
-          echo "Compartment retrieved."
+          echo "Compartment retrieved: $COMPARTMENT_ID"
 
-      # 5. Check existing instances (force stderr output)
+      # 6. Check existing instances
       - name: Check for an existing instance
         id: instance_check
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Checking OCI compute instances..."
+          echo "Checking OCI compute instances in compartment: $COMPARTMENT_ID"
           RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
           ERR_FILE="$RUNNER_TEMP/oci-error.log"
 
@@ -146,9 +157,16 @@ jobs:
             echo "ERROR: OCI command failed or returned empty output."
             echo "--- stderr (full) ---"
             cat "$ERR_FILE"
-            echo "--- stdout (first 200 chars) ---"
-            head -c 200 "$RESPONSE_FILE"
+            echo "--- stdout (first 500 chars) ---"
+            head -c 500 "$RESPONSE_FILE"
+            echo ""
+            echo "--- Debug: Try listing instances in tenancy root compartment ---"
+            oci compute instance list --compartment-id "$OCI_TENANCY_OCID" --all --output table || true
             exit 1
+          fi
+
+          if grep -q '"data": *\[\]' "$RESPONSE_FILE"; then
+            echo "WARNING: OCI returned an empty data array (no instances in this compartment)."
           fi
 
           INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
@@ -188,24 +206,22 @@ jobs:
             echo "found=true" >> "$GITHUB_OUTPUT"
 
             echo "Disabling future scheduled retries..."
-
             gh api --method PUT \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable" \
               || echo "WARNING: Could not disable workflow automatically."
-
           else
             echo "No existing instances found."
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # 6. Skip deployment if VM exists
+      # 7. Skip deployment if VM exists
       - name: Skip deployment if instance exists
         if: steps.instance_check.outputs.found == 'true'
         run: |
           echo "An existing instance was detected."
           echo "Deployment skipped to prevent duplicates."
 
-      # 7. Inspect previous Apply jobs
+      # 8. Inspect previous Apply jobs
       - name: Inspect previous Apply jobs
         id: previous_job
         if: steps.instance_check.outputs.found == 'false'
@@ -284,22 +300,16 @@ jobs:
           fi
 
           case "$LAST_JOB_STATE" in
-
             FAILED)
               echo "Inspecting previous Apply failure..."
-
               sleep 3
-
               LOGS=$(oci resource-manager job get-job-logs-content \
                 --job-id "$LAST_JOB_ID" 2>&1 || true)
-
               if echo "$LOGS" | grep -Eiq \
                 'out of host capacity|host capacity|out of capacity'; then
-
                 echo "Capacity failure confirmed."
                 echo "Retry is permitted."
                 echo "should_apply=true" >> "$GITHUB_OUTPUT"
-
               else
                 echo "Failure is not confirmed as a capacity issue."
                 echo "$LOGS" | tail -n 80
@@ -307,21 +317,18 @@ jobs:
                 exit 1
               fi
               ;;
-
             SUCCEEDED)
               echo "Previous Apply succeeded but no instance was detected."
               echo "Manual investigation required."
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
-
             CANCELED)
               echo "Previous Apply was canceled."
               echo "Manual investigation required."
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
               exit 1
               ;;
-
             *)
               echo "Unexpected Apply state: $LAST_JOB_STATE"
               echo "should_apply=false" >> "$GITHUB_OUTPUT"
@@ -329,7 +336,7 @@ jobs:
               ;;
           esac
 
-      # 8. Submit Apply job
+      # 9. Submit Apply job
       - name: Submit OCI Apply job
         id: apply
         if: |
@@ -338,9 +345,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           echo "Submitting OCI Apply job..."
-
           JOB_ID=$(oci resource-manager job create-apply-job \
             --stack-id "$OCI_STACK_OCID" \
             --execution-plan-strategy AUTO_APPROVED \
@@ -354,20 +359,17 @@ jobs:
           fi
 
           echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
-
           echo "Apply job submitted: $JOB_ID"
 
-      # 9. Monitor Apply job
+      # 10. Monitor Apply job
       - name: Monitor OCI Apply job
         if: steps.apply.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
-
           echo "Monitoring Apply job: $JOB_ID"
 
           for attempt in $(seq 1 30); do
-
             STATE=$(oci resource-manager job get \
               --job-id "$JOB_ID" \
               --query 'data."lifecycle-state"' \
@@ -376,14 +378,10 @@ jobs:
             echo "Check $attempt: $STATE"
 
             case "$STATE" in
-
               SUCCEEDED)
                 echo "Apply succeeded."
-
                 sleep 3
-
                 RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
-
                 oci compute instance list \
                   --compartment-id "$COMPARTMENT_ID" \
                   --all \
@@ -420,31 +418,24 @@ jobs:
                 fi
 
                 echo "Instance detected successfully."
-
                 echo "Disabling future scheduled retries..."
-
                 gh api --method PUT \
                   "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable"
-
                 echo "Deployment completed."
                 exit 0
                 ;;
 
               FAILED)
                 echo "Apply failed."
-
                 sleep 3
-
                 LOGS=$(oci resource-manager job get-job-logs-content \
                   --job-id "$JOB_ID" 2>&1 || true)
 
                 if echo "$LOGS" | grep -Eiq \
                   'out of host capacity|host capacity|out of capacity'; then
-
                   echo "Confirmed capacity failure."
                   echo "Next scheduled run can retry."
                   exit 0
-
                 else
                   echo "Non-capacity failure detected."
                   echo "$LOGS" | tail -n 100
@@ -466,7 +457,6 @@ jobs:
                 exit 1
                 ;;
             esac
-
           done
 
           echo "Apply is still running."
