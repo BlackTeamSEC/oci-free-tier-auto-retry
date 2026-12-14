@@ -1,3 +1,4 @@
+# Trigger refresh
 name: OCI Ubuntu Free Tier Auto Retry
 
 on:
