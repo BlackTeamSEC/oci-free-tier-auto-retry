@@ -1,0 +1,417 @@
+name: Fix OCI Retry YAML
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Overwrite file with correct code
+        run: |
+          cat << 'EOF' > .github/workflows/oci-retry.yml
+          name: OCI Ubuntu Free Tier Auto Retry
+          
+          on:
+            schedule:
+              - cron: '*/30 * * * *'
+            workflow_dispatch:
+          
+          permissions:
+            contents: read
+            actions: write
+          
+          concurrency:
+            group: oci-ubuntu-stack-apply
+            cancel-in-progress: false
+          
+          jobs:
+            deploy:
+              runs-on: ubuntu-22.04
+              timeout-minutes: 40
+          
+              env:
+                OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+                OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+                OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+                OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+                OCI_REGION: ${{ vars.OCI_REGION }}
+                OCI_STACK_OCID: ${{ vars.OCI_STACK_OCID }}
+                GH_TOKEN: ${{ github.token }}
+          
+              steps:
+                - name: Set up Python
+                  uses: actions/setup-python@v6
+                  with:
+                    python-version: '3.12'
+          
+                - name: Install OCI CLI
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    python -m pip install --upgrade pip
+                    python -m pip install oci-cli
+                    oci --version
+          
+                - name: Configure OCI authentication
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    for name in OCI_USER_OCID OCI_TENANCY_OCID OCI_FINGERPRINT OCI_PRIVATE_KEY OCI_REGION OCI_STACK_OCID; do
+                      if [[ -z "${!name:-}" ]]; then
+                        echo "Missing configuration: $name"
+                        exit 1
+                      fi
+                    done
+                    mkdir -p "$HOME/.oci"
+                    chmod 700 "$HOME/.oci"
+                    printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
+                    chmod 600 "$HOME/.oci/oci_api_key.pem"
+                    if ! openssl rsa -in "$HOME/.oci/oci_api_key.pem" -check -noout 2>&1; then
+                      echo "ERROR: The provided OCI_PRIVATE_KEY is not a valid RSA private key."
+                      exit 1
+                    fi
+                    cat > "$HOME/.oci/config" <<CFG
+                    [DEFAULT]
+                    user=$OCI_USER_OCID
+                    fingerprint=$OCI_FINGERPRINT
+                    tenancy=$OCI_TENANCY_OCID
+                    region=$OCI_REGION
+                    key_file=$HOME/.oci/oci_api_key.pem
+                    CFG
+                    chmod 600 "$HOME/.oci/config"
+                    echo "OCI authentication configured."
+          
+                - name: Verify stack and retrieve compartment
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    STACK_JSON=$(oci resource-manager stack get \
+                      --config-file "$HOME/.oci/config" \
+                      --stack-id "$OCI_STACK_OCID" \
+                      --output json 2>&1) || {
+                        echo "ERROR: Failed to get stack info."
+                        echo "$STACK_JSON"
+                        exit 1
+                      }
+                    read -r COMPARTMENT_ID STACK_STATE < <(
+                      printf '%s' "$STACK_JSON" | python -c '
+                    import json, sys
+                    d = json.load(sys.stdin)["data"]
+                    print(d["compartment-id"], d["lifecycle-state"])
+                    '
+                    )
+                    COMPARTMENT_ID=$(echo -n "$COMPARTMENT_ID" | tr -d '[:space:]')
+                    STACK_STATE=$(echo -n "$STACK_STATE" | tr -d '[:space:]')
+                    if [[ "$STACK_STATE" != "ACTIVE" ]]; then
+                      echo "Stack is not ACTIVE: $STACK_STATE"
+                      exit 1
+                    fi
+                    if [[ -z "$COMPARTMENT_ID" ]]; then
+                      echo "Compartment OCID missing."
+                      exit 1
+                    fi
+                    echo "COMPARTMENT_ID=$COMPARTMENT_ID" >> "$GITHUB_ENV"
+                    echo "Ubuntu stack verified."
+                    echo "Compartment retrieved."
+          
+                - name: Check for an existing instance
+                  id: instance_check
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    echo "Checking OCI compute instances in compartment..."
+                    RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
+                    
+                    set +e
+                    oci compute instance list \
+                      --config-file "$HOME/.oci/config" \
+                      --profile DEFAULT \
+                      --compartment-id "$COMPARTMENT_ID" \
+                      --all \
+                      --output json > "$RESPONSE_FILE"
+                    EXIT_CODE=$?
+                    set -e
+                    
+                    echo "OCI exit code: $EXIT_CODE"
+                    echo "Response file size: $(wc -c < "$RESPONSE_FILE") bytes"
+                    
+                    if [[ $EXIT_CODE -ne 0 ]] || [[ ! -s "$RESPONSE_FILE" ]]; then
+                      echo "WARNING: OCI command failed or returned empty output. Assuming 0 instances."
+                      echo "found=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                    fi
+                    
+                    INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              try:
+                  response = json.load(f)
+              except json.JSONDecodeError:
+                  f.seek(0)
+                  print("ERROR: OCI returned invalid JSON. Raw output:", file=sys.stderr)
+                  print(f.read(), file=sys.stderr)
+                  sys.exit(1)
+          instances = response if isinstance(response, list) else response.get("data", [])
+          if not isinstance(instances, list):
+              print("Unexpected OCI response structure", file=sys.stderr)
+              sys.exit(1)
+          active = [item for item in instances if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")]
+          print(len(active))
+          PY
+                    )
+                    
+                    echo "Existing instances: $INSTANCE_COUNT"
+                    
+                    if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]]; then
+                      echo "Invalid instance count."
+                      exit 1
+                    fi
+                    
+                    if [[ "$INSTANCE_COUNT" -gt 0 ]]; then
+                      echo "Existing instance detected."
+                      echo "found=true" >> "$GITHUB_OUTPUT"
+                      echo "Disabling future scheduled retries..."
+                      gh api --method PUT \
+                        "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable" \
+                        || echo "WARNING: Could not disable workflow automatically."
+                    else
+                      echo "No existing instances found."
+                      echo "found=false" >> "$GITHUB_OUTPUT"
+                    fi
+          
+                - name: Skip deployment if instance exists
+                  if: steps.instance_check.outputs.found == 'true'
+                  run: |
+                    echo "An existing instance was detected."
+                    echo "Deployment skipped to prevent duplicates."
+          
+                - name: Inspect previous Apply jobs
+                  id: previous_job
+                  if: steps.instance_check.outputs.found == 'false'
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    JOB_FILE="$RUNNER_TEMP/oci-jobs.json"
+                    
+                    oci resource-manager job list \
+                      --config-file "$HOME/.oci/config" \
+                      --stack-id "$OCI_STACK_OCID" \
+                      --all \
+                      --output json > "$JOB_FILE"
+                      
+                    if [[ ! -s "$JOB_FILE" ]]; then
+                      echo "ERROR: OCI job list response file is empty."
+                      exit 1
+                    fi
+                    
+                    read -r ACTIVE_COUNT LAST_JOB_ID LAST_JOB_STATE < <(
+                      python - "$JOB_FILE" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
+          if isinstance(response, list):
+              jobs = response
+          elif isinstance(response, dict) and isinstance(response.get("data"), list):
+              jobs = response["data"]
+          else:
+              print("Unexpected OCI job response structure", file=sys.stderr)
+              sys.exit(1)
+          apply_jobs = [job for job in jobs if str(job.get("operation", "")).upper() == "APPLY"]
+          active_states = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
+          active = [job for job in apply_jobs if job.get("lifecycle-state") in active_states]
+          latest = max(apply_jobs, key=lambda job: job.get("time-created", ""), default=None)
+          print(
+              len(active),
+              latest.get("id", "-") if latest else "-",
+              latest.get("lifecycle-state", "-") if latest else "-"
+          )
+          PY
+                    )
+                    
+                    echo "Active Apply jobs: $ACTIVE_COUNT"
+                    echo "Latest Apply state: $LAST_JOB_STATE"
+                    
+                    if [[ "$ACTIVE_COUNT" -gt 0 ]]; then
+                      echo "An Apply job is already running."
+                      echo "Skipping this retry."
+                      echo "should_apply=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                    fi
+                    
+                    if [[ "$LAST_JOB_ID" == "-" ]]; then
+                      echo "No previous Apply job found."
+                      echo "should_apply=true" >> "$GITHUB_OUTPUT"
+                      exit 0
+                    fi
+                    
+                    case "$LAST_JOB_STATE" in
+                      FAILED)
+                        echo "Inspecting previous Apply failure..."
+                        sleep 3
+                        LOGS=$(oci resource-manager job get-job-logs-content \
+                          --config-file "$HOME/.oci/config" \
+                          --job-id "$LAST_JOB_ID" 2>&1 || true)
+                        if echo "$LOGS" | grep -Eiq 'out of host capacity|host capacity|out of capacity'; then
+                          echo "Capacity failure confirmed."
+                          echo "Retry is permitted."
+                          echo "should_apply=true" >> "$GITHUB_OUTPUT"
+                        else
+                          echo "Failure is not confirmed as a capacity issue."
+                          echo "$LOGS" | tail -n 80
+                          echo "should_apply=false" >> "$GITHUB_OUTPUT"
+                          exit 1
+                        fi
+                        ;;
+                      SUCCEEDED)
+                        echo "Previous Apply succeeded but no instance was detected."
+                        echo "Manual investigation required."
+                        echo "should_apply=false" >> "$GITHUB_OUTPUT"
+                        exit 1
+                        ;;
+                      CANCELED)
+                        echo "Previous Apply was canceled."
+                        echo "Manual investigation required."
+                        echo "should_apply=false" >> "$GITHUB_OUTPUT"
+                        exit 1
+                        ;;
+                      *)
+                        echo "Unexpected Apply state: $LAST_JOB_STATE"
+                        echo "should_apply=false" >> "$GITHUB_OUTPUT"
+                        exit 1
+                        ;;
+                    esac
+          
+                - name: Submit OCI Apply job
+                  id: apply
+                  if: |
+                    steps.instance_check.outputs.found == 'false' &&
+                    steps.previous_job.outputs.should_apply == 'true'
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    echo "Submitting OCI Apply job..."
+                    
+                    JOB_ID=$(oci resource-manager job create-apply-job \
+                      --config-file "$HOME/.oci/config" \
+                      --stack-id "$OCI_STACK_OCID" \
+                      --execution-plan-strategy AUTO_APPROVED \
+                      --display-name "Ubuntu Free Tier retry $(date -u +%Y%m%dT%H%M%SZ)" \
+                      --query 'data.id' \
+                      --raw-output)
+                      
+                    if [[ -z "$JOB_ID" || "$JOB_ID" == "None" ]]; then
+                      echo "Apply job submission failed."
+                      exit 1
+                    fi
+                    
+                    echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+                    echo "Apply job submitted: $JOB_ID"
+          
+                - name: Monitor OCI Apply job
+                  if: steps.apply.outcome == 'success'
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    echo "Monitoring Apply job: $JOB_ID"
+                    
+                    for attempt in $(seq 1 30); do
+                      STATE=$(oci resource-manager job get \
+                        --config-file "$HOME/.oci/config" \
+                        --job-id "$JOB_ID" \
+                        --query 'data."lifecycle-state"' \
+                        --raw-output)
+                        
+                      echo "Check $attempt: $STATE"
+                      
+                      case "$STATE" in
+                        SUCCEEDED)
+                          echo "Apply succeeded."
+                          sleep 3
+                          RESPONSE_FILE="$RUNNER_TEMP/oci-instances.json"
+                          
+                          oci compute instance list \
+                            --config-file "$HOME/.oci/config" \
+                            --compartment-id "$COMPARTMENT_ID" \
+                            --all \
+                            --output json > "$RESPONSE_FILE"
+                            
+                          if [[ ! -s "$RESPONSE_FILE" ]]; then
+                            echo "ERROR: OCI instance response file is empty."
+                            exit 1
+                          fi
+                          
+                          INSTANCE_COUNT=$(python - "$RESPONSE_FILE" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              response = json.load(f)
+          instances = response if isinstance(response, list) else response.get("data")
+          if not isinstance(instances, list):
+              raise SystemExit("Unexpected OCI instance response")
+          print(sum(1 for item in instances if item.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")))
+          PY
+                          )
+                          
+                          if [[ ! "$INSTANCE_COUNT" =~ ^[0-9]+$ ]] || [[ "$INSTANCE_COUNT" -eq 0 ]]; then
+                            echo "Apply succeeded but no instance was detected."
+                            exit 1
+                          fi
+                          
+                          echo "Instance detected successfully."
+                          echo "Disabling future scheduled retries..."
+                          
+                          gh api --method PUT \
+                            "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-retry.yml/disable"
+                            
+                          echo "Deployment completed."
+                          exit 0
+                          ;;
+                        FAILED)
+                          echo "Apply failed."
+                          sleep 3
+                          LOGS=$(oci resource-manager job get-job-logs-content \
+                            --config-file "$HOME/.oci/config" \
+                            --job-id "$JOB_ID" 2>&1 || true)
+                            
+                          if echo "$LOGS" | grep -Eiq 'out of host capacity|host capacity|out of capacity'; then
+                            echo "Confirmed capacity failure."
+                            echo "Next scheduled run can retry."
+                            exit 0
+                          else
+                            echo "Non-capacity failure detected."
+                            echo "$LOGS" | tail -n 100
+                            exit 1
+                          fi
+                          ;;
+                        CANCELED)
+                          echo "Apply job was canceled."
+                          exit 1
+                          ;;
+                        ACCEPTED|IN_PROGRESS|CANCELING)
+                          sleep 60
+                          ;;
+                        *)
+                          echo "Unexpected job state: $STATE"
+                          exit 1
+                          ;;
+                      esac
+                    done
+                    
+                    echo "Apply is still running."
+                    echo "Next scheduled run will check its status."
+          EOF
+
+      - name: Commit and push changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .github/workflows/oci-retry.yml
+          git commit -m "Auto-fix YAML syntax and formatting"
+          git push
